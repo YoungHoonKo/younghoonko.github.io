@@ -131,9 +131,102 @@ Dash의 `clickData`는 같은 점을 다시 클릭하면 값이 바뀌지 않아
 
 ---
 
-## 4. 테스트
+## 4. 코드 구조
 
-계산(`analytics.py`)과 렌더링(`render_dashboard`)을 Dash에 의존하지 않는 순수 함수로 만든 덕분에 브라우저 없이 테스트할 수 있다.
+13주차에 배운 권장 구조대로 화면(layout), 그림(figures), 계산(analytics), 연결(callbacks)을 나눴다.
+
+```text
+과제5(plotly)/
+├── app.py               # Dash 앱 생성, 데이터 로드, 콜백 등록 (실행 진입점)
+├── config.py            # 경로, 색, 필터 목록 같은 설정값
+├── prepare_data.py      # 원본 CSV → 정제 CSV (한 번만 실행)
+├── services/
+│   ├── data_loader.py   # 정제 CSV 읽기, 필수 컬럼 검사
+│   ├── analytics.py     # 필터·KPI·집계 (pandas만 사용)
+│   ├── figures.py       # 집계 결과 → Plotly Figure
+│   ├── layout.py        # 화면 배치
+│   └── callbacks.py     # 이벤트 해석 + render_dashboard + Dash 연결
+└── tests/               # pytest 42개
+```
+
+### 필터: 차원끼리는 AND, 한 차원 안은 OR
+
+```python
+DIMENSION_COLUMNS = {"month": "Order Month", "region": "Region", "category": "Category",
+                     "segment": "Segment", "state": "State", "subcategory": "Sub-Category"}
+
+def apply_filters(frame, selections, exclude=None):
+    result = frame
+    for key, column_name in DIMENSION_COLUMNS.items():
+        if key == exclude:          # 자기 차원은 건너뛰기 (강조용)
+            continue
+        values = selections.get(key)
+        if values:                  # None, []는 "필터 없음"
+            result = result[result[column_name].isin(values)]
+    return result
+```
+
+"West 또는 East 지역" **그리고** "Technology"처럼 읽힌다. `isin`이 한 차원 안의 OR을, 반복해서 거르는 것이 차원 간 AND를 만든다.
+
+### 클릭은 토글로
+
+```python
+def toggle_selection(current, clicked):
+    selected = list(current or [])
+    if clicked in selected:
+        selected.remove(clicked)    # 이미 있으면 해제
+    else:
+        selected.append(clicked)    # 없으면 추가
+    return selected
+```
+
+차트 클릭 콜백은 이 함수의 결과를 **드롭다운 값으로** 돌려줄 뿐 필터를 직접 걸지 않는다. 그래서 드롭다운 6개의 `value`가 유일한 선택 상태가 되고, 드롭다운이 바뀔 때 `render_dashboard()` 한 번이 KPI 3개와 차트 7개를 모두 다시 만든다.
+
+### 렌더링을 순수 함수로
+
+```python
+def render_dashboard(frame, selections) -> DashboardView:
+    filtered = apply_filters(frame, selections)
+    kpis = compute_kpis(filtered)
+    ...
+    return DashboardView(kpis=kpis, category=figures.fig_category(
+        analytics.category_sales(cross("category")), selections.get("category")), ...)
+```
+
+입력(데이터, 선택값)이 같으면 출력이 항상 같고 Dash 객체에 의존하지 않는다. 이 덕분에 다음 절의 테스트가 브라우저 없이 가능하다.
+
+### 작은 배려들
+
+| 위치 | 처리 |
+| --- | --- |
+| 상위 10개 주 | 선택한 주가 순위 밖으로 밀려도 `include`로 차트에 남김 (선택했는데 사라지는 혼란 방지) |
+| 히스토그램 | 상위 5% 대형 주문은 x축 범위 밖으로 두고 축 이름에 명시. 꼬리 때문에 대부분의 막대가 납작해지는 것 방지 |
+| 빈 결과 | 필터 조합에 데이터가 없으면 "선택한 조건에 해당하는 데이터가 없습니다" 빈 그림 |
+| KPI 보조 문구 | 필터가 걸리면 "전체의 x%", "전체 평균 459.48"을 함께 표시 |
+| 필터 요약 | "현재 필터 · 카테고리: Technology"처럼 지금 걸린 조건을 문장으로 표시 |
+
+---
+
+## 5. 테스트
+
+계산(`analytics.py`)과 렌더링(`render_dashboard`)을 Dash에 의존하지 않는 순수 함수로 만든 덕분에 브라우저 없이 테스트할 수 있다. 테스트 데이터는 일부러 **한 주문에 두 품목이 든 행**을 넣어, 행 수(5)와 주문 수(4)가 다르게 만들었다.
+
+```python
+@pytest.fixture
+def frame():
+    """주문 4건, 행 5개. O1은 한 주문에 두 품목이 들어 있다. 총 매출 400."""
+    rows = [("O1", "2017-01", "West", "California", "Technology", "Phones", "Consumer", 100.0),
+            ("O1", "2017-01", "West", "California", "Furniture", "Chairs", "Consumer", 50.0),
+            ("O2", "2017-01", "East", "New York", "Furniture", "Chairs", "Corporate", 200.0),
+            ("O3", "2017-02", "East", "New York", "Office Supplies", "Paper", "Corporate", 10.0),
+            ("O4", "2017-02", "West", "Washington", "Technology", "Phones", "Consumer", 40.0)]
+    ...
+
+def test_no_selection_returns_all_rows(frame):
+    assert len(apply_filters(frame, {})) == 5
+```
+
+다만 이 데이터로 7절 (1)의 문제(Technology 필터 시 70 vs 95)를 잡아내는 테스트는 없었다. 테스트는 **내가 의도한 동작**을 고정할 뿐, 의도 자체가 맞는지는 확인해 주지 않는다.
 
 ```bash
 python -m pytest -q
@@ -149,7 +242,7 @@ python -m pytest -q
 
 ---
 
-## 5. 인사이트 다시 검증하기
+## 6. 인사이트 다시 검증하기
 
 제출한 인사이트 5개를 정제 데이터에서 pandas로 다시 계산했다. 모두 일치했다.
 
@@ -171,16 +264,36 @@ print(orders.median(), orders.mean(), top.sum() / orders.sum())   # 151.9  459.5
 
 ---
 
-## 6. 다시 보니 보인 문제와 개선점
+## 7. 다시 보니 보인 문제와 개선점
 
 ### (1) 필터를 걸면 "평균 주문 금액"의 뜻이 바뀐다
 
 위 Technology 화면에서 평균 주문 금액이 544.74로 나온다. 이 값은 "Technology 품목이 들어 있는 주문 1,519건의 **Technology 매출**만 더해 나눈 것"이다. 그 주문에 함께 담긴 의자나 종이 값은 빠진다. 그런데 카드 이름은 "평균 주문 금액"이라 **주문 1건 전체의 금액**처럼 읽힌다. 아래 히스토그램 "주문 1건의 합계 금액"도 같은 문제다.
 
+얼마나 다른지 직접 계산해 봤다.
+
+| Technology 필터 | 계산 | 값 |
+| --- | --- | --- |
+| 지금 KPI | Technology 매출 ÷ 주문 1,519건 | **544.74** |
+| 주문 전체 금액 | 그 1,519건에 담긴 모든 품목의 매출 ÷ 1,519 | **824.29** |
+
+같은 주문인데 50% 넘게 차이 난다. 테스트용 작은 데이터로 보면 원인이 바로 보인다. 주문 O1에 Technology 100과 Furniture 50이 함께 있고, O4는 Technology 40만 있을 때
+
+$$\text{지금 KPI} = \frac{100 + 40}{2} = 70, \qquad \text{주문 전체 금액 평균} = \frac{(100 + 50) + 40}{2} = 95$$
+
 필터가 없을 때는 둘이 같아서 드러나지 않다가, 카테고리나 서브카테고리 필터를 걸 때만 의미가 달라진다. 개선 방법은 둘 중 하나다.
 
 - 이름을 "주문당 (필터한 품목의) 평균 매출"처럼 정확히 바꾸거나
 - 필터로 **주문을 고른 뒤**, 그 주문의 전체 금액을 원본에서 다시 합산
+
+```python
+def order_level_kpi(frame, filtered):
+    ids = filtered["Order ID"].unique()
+    totals = frame[frame["Order ID"].isin(ids)].groupby("Order ID")["Sales"].sum()
+    return totals.mean()            # Technology 필터에서 824.29
+```
+
+어느 쪽이 맞는지는 질문에 달렸다. "Technology가 주문당 얼마를 버나"라면 지금 값(544.74)이, "Technology를 사는 고객의 장바구니는 얼마나 큰가"라면 824.29가 답이다. 어느 질문에 답하는 카드인지 **이름에 드러나야** 한다.
 
 지역, 주, 세그먼트, 월 필터는 한 주문이 하나의 값만 가지므로(다시 확인해 보니 여러 지역이나 여러 달에 걸친 주문은 0건) 문제가 없다. 품목 차원(카테고리, 서브카테고리)에서만 생긴다.
 
@@ -196,14 +309,14 @@ Profit이 없어서 "Copiers는 단가가 높으니 단가 중심으로 관리�
 
 | 위치 | 문제 | 개선 |
 | --- | --- | --- |
-| KPI, 히스토그램 | 품목 필터 시 "주문 금액"이 품목 매출로 바뀜 | 이름 변경 또는 주문 단위로 재합산 |
+| KPI, 히스토그램 | 품목 필터 시 "주문 금액"이 품목 매출로 바뀜 (544.74 vs 824.29) | 이름 변경 또는 주문 단위로 재합산, 테스트 추가 |
 | 데이터 | Profit, Quantity 없음 | 컬럼이 있는 데이터로 확장 (코드는 준비됨) |
 | 산점도 | 주문 수가 품목 간 중복 | 차트 설명에 명시 |
 | 날짜 | (해결) 형식 미지정 시 5,841행 NaT, 나머지는 월/일 뒤바뀜 | `format` 명시와 테스트로 고정 |
 
 ---
 
-## 7. 느낀 점
+## 8. 느낀 점
 
 가장 크게 배운 건 **에러가 안 나는 오류**의 무서움이다. 날짜를 형식 없이 읽었을 때 NaT만 생겼다면 바로 알아챘겠지만, 나머지 3,959행은 아무 경고 없이 월과 일이 바뀌어 들어갔다. 월 필터에 `NaT`가 보인 덕분에 발견했지, 아니었다면 틀린 추세 그래프로 인사이트를 썼을 것이다. 날짜 형식은 항상 명시하고, 테스트로 고정해 두는 습관을 들였다.
 

@@ -1,6 +1,6 @@
 ---
 title: 09. Artificial Intelligence(AI)_Pretrained Language Models (BERT, Knowledge Distillation)
-description: "사전학습 언어 모델(PLM) 정리: 전이학습과 자기지도학습, ELMo에서 시작된 PLM 계보와 빈익빈 부익부, 미세 조정(DistilBERT 감정 분석 예제), Hugging Face와 AI Hub, BERT의 양방향 인코더와 세 가지 임베딩, MLM(15%, 80/10/10)과 NSP, RoBERTa(동적 마스킹, NSP 제거, 160GB), ALBERT(파라미터 공유, 임베딩 분해, SOP), BERTSUM, VideoBERT, 지식 증류의 암흑 지식과 온도. transformers로 파라미터 수를 세고 온도에 따른 엔트로피를 계산해 확인한 결과와 강의 자료 정정, 느낀 점"
+description: "사전학습 언어 모델(PLM) 정리: 전이학습과 자기지도학습, ELMo에서 시작된 PLM 계보와 빈익빈 부익부, 미세 조정(DistilBERT 감정 분석 예제), Hugging Face와 AI Hub, BERT의 양방향 인코더와 세 가지 임베딩, MLM(15%, 80/10/10)과 NSP, RoBERTa(동적 마스킹, NSP 제거, 160GB), ALBERT(파라미터 공유, 임베딩 분해, SOP), BERTSUM, VideoBERT, 지식 증류의 암흑 지식과 온도. transformers로 BERT-base·large·ALBERT·DistilBERT 파라미터 수와 태스크별 출력 모양을 확인하고, MLM 마스킹과 증류 손실(T²)을 직접 구현해 본 결과, 강의 자료 정정 7곳, 느낀 점"
 Author: YoungHoon Ko
 date: 2026-12-01 11:50:00 +0900
 categories: [University(2026-Second-Semester), Artificial Intelligence(AI)]
@@ -114,7 +114,16 @@ Trainer(model=model, args=args, train_dataset=train_data, processing_class=token
 | 세그먼트 임베딩 | 첫 문장(A)인지 둘째 문장(B)인지 |
 | 위치 임베딩 | 몇 번째 토큰인지 |
 
-세 벡터를 **더해서** 인코더에 넣는다. `[CLS]`는 맨 앞, `[SEP]`는 문장 경계에 넣는다.
+세 벡터를 **더해서** 인코더에 넣는다. `[CLS]`는 맨 앞, `[SEP]`는 문장 경계에 넣는다. "playing"이 `play`와 `##ing`으로 나뉜 것은 04편에서 본 WordPiece 토큰화다.
+
+### BERT-base와 BERT-large (보충)
+
+| | 층 수 L | 은닉 크기 H | head 수 A | 파라미터 |
+| --- | --- | --- | --- | --- |
+| BERT-base | 12 | 768 | 12 | 약 1억 1천만 (직접 세면 109,482,240) |
+| BERT-large | 24 | 1,024 | 16 | 약 3억 4천만 (직접 세면 335,141,888) |
+
+강의 그래프의 "BERT (2018) 0.34B"는 large 기준이다. head 하나의 차원은 base가 768 / 12 = 64, large가 1,024 / 16 = 64로 같다. 08편의 바닐라 Transformer(512 / 8 = 64)와도 같은 크기다.
 
 > **(중요!!)** 강의 자료에는 위치 임베딩이 "토큰 위치에 삼각함수 적용"이라고 되어 있지만, BERT는 08편의 sin/cos 고정 인코딩이 아니라 **학습되는 위치 임베딩**(512 × 768 행렬)을 쓴다. `BertModel`을 만들어 보면 `position_embeddings.weight`가 (512, 768) 크기의 학습 파라미터다. 그래서 BERT는 512 토큰보다 긴 입력을 받을 수 없다.
 {: .prompt-warning }
@@ -128,6 +137,23 @@ Trainer(model=model, args=args, train_dataset=train_data, processing_class=token
 3. **10%** 는 아무 단어로 바꾸고
 4. **10%** 는 그대로 둔다
 
+```python
+def mask_tokens(ids, vocab_size, mask_id=103, p=0.15, special=(101, 102)):
+    labels = ids.clone(); ids = ids.clone()
+    prob = torch.full(ids.shape, p)
+    for s in special:
+        prob[ids == s] = 0                          # [CLS], [SEP]은 가리지 않음
+    sel = torch.bernoulli(prob).bool()              # 15% 선택
+    labels[~sel] = -100                             # 선택 안 된 자리는 손실 계산 제외
+    rep = torch.bernoulli(torch.full(ids.shape, 0.8)).bool() & sel
+    ids[rep] = mask_id                              # 그중 80% → [MASK]
+    rnd = torch.bernoulli(torch.full(ids.shape, 0.5)).bool() & sel & ~rep
+    ids[rnd] = torch.randint(vocab_size, ids.shape)[rnd]   # 남은 20%의 절반 → 랜덤
+    return ids, labels                              # 나머지 10%는 그대로
+```
+
+128토큰 문장 200개에 적용해 보니 선택 비율 14.6%(특수 토큰 2개를 빼서 15%보다 조금 낮음), 선택된 것 중 `[MASK]` 80.5%, 그대로 9.5%였다. `labels`에 -100을 넣는 것은 PyTorch `CrossEntropyLoss`의 `ignore_index` 기본값이라서, **선택된 15%에서만 손실을 계산**하게 된다. 나머지 85%는 입력으로만 쓰인다.
+
 왜 다 `[MASK]`로 가리지 않을까? 미세 조정과 실제 사용할 때는 `[MASK]`가 절대 나오지 않는다. 학습 때만 보던 토큰에 의존하지 않도록, 일부는 바꾸거나 그대로 둬서 **모든 토큰의 표현을 신경 쓰게** 만든다. 전체 기준으로 보면 12%가 `[MASK]`, 1.5%가 랜덤, 1.5%가 그대로다(10만 토큰으로 시뮬레이션해도 0.118, 0.016, 0.016).
 
 ### 사전학습 2: NSP (Next Sentence Prediction)
@@ -138,6 +164,25 @@ Trainer(model=model, args=args, train_dataset=train_data, processing_class=token
 ```
 
 질의응답과 텍스트 함의처럼 **문장 사이 관계**가 필요한 태스크를 위해 `[CLS]` 위치의 출력으로 이어지는지 맞힌다. 하지만 뒤에 나온 RoBERTa 실험에서 성능 향상이 미미하다고 밝혀져 제거된다.
+
+### 다운스트림 태스크별 출력 (보충)
+
+강의 41쪽의 네 가지 태스크는 같은 BERT 본체에 **출력층만 다르게** 붙인다. 토큰 10개짜리 입력을 무작위 초기화한 모델에 넣어 출력 모양을 확인했다.
+
+| 태스크 | `transformers` 클래스 | 쓰는 출력 | 출력 모양 |
+| --- | --- | --- | --- |
+| 텍스트 분류, 언어 추론 | `BertForSequenceClassification` | `[CLS]` 벡터 하나 | (1, 레이블 수) = (1, 3) |
+| 개체명 인식 | `BertForTokenClassification` | **모든 토큰** 벡터 | (1, 10, 3) |
+| 질의응답 | `BertForQuestionAnswering` | 모든 토큰 → 시작, 끝 점수 | (1, 10), (1, 10) |
+| 사전학습 MLM | `BertForMaskedLM` | 모든 토큰 → 단어 사전 | (1, 10, 30,522) |
+
+```python
+from transformers import BertConfig, BertForSequenceClassification
+m = BertForSequenceClassification(BertConfig(num_labels=3)).eval()
+print(m(input_ids=ids).logits.shape)     # torch.Size([1, 3])
+```
+
+질의응답은 정답을 **생성하지 않고**, 지문 안에서 답이 시작하는 토큰과 끝나는 토큰의 위치를 고른다. BERT가 "NLU 전용, 생성 태스크 없음"(35쪽)인 이유가 출력 모양에서도 보인다.
 
 ---
 
@@ -240,6 +285,31 @@ flowchart LR
 
 교사는 고정(Freeze)하고 학생만 학습한다. 학생은 교사의 부드러운 확률을 따라가는 **증류 손실**과 실제 정답을 맞히는 **학생 손실**을 함께 줄인다. $$\alpha$$, $$\beta$$는 하이퍼파라미터다.
 
+### 증류 손실 코드 (보충)
+
+```python
+import torch.nn.functional as F
+
+def kd_loss(s_logits, t_logits, y, T=4.0, alpha=0.5):
+    soft = F.kl_div(F.log_softmax(s_logits / T, -1),
+                    F.softmax(t_logits / T, -1), reduction="batchmean") * T * T   # 증류 손실
+    hard = F.cross_entropy(s_logits, y)                                           # 학생 손실
+    return alpha * soft + (1 - alpha) * hard
+```
+
+- 증류 손실은 교사와 학생의 **온도 적용 분포 사이 KL 발산**이다
+- $$T^2$$를 곱하는 이유: 온도로 나누면 기울기가 $$1/T^2$$만큼 작아지므로, 학생 손실과 크기를 맞추려고 다시 곱한다 (Hinton et al., 2015)
+- 강의 식의 $$\beta$$를 여기서는 $$1 - \alpha$$로 두었다
+
+교사 로짓 (9, 1, 3, 2.5, 0.5)에 대해 **둘 다 정답(Homework)을 맞히는** 두 학생을 비교했다.
+
+| 학생 로짓 | 학생 손실 | 증류 손실 (T = 4) |
+| --- | --- | --- |
+| A: (5, 0.5, 2, 1.8, 0.3), Book과 Assignment를 Cake, Car보다 높게 | 0.105 | **1.393** |
+| B: (5, 2, 0.3, 0.5, 1.8), Cake와 Car를 더 높게 | 0.105 | **1.997** |
+
+정답만 보는 학생 손실은 둘이 같지만, 증류 손실은 교사의 암흑 지식(어떤 오답이 더 그럴듯한가)을 따른 A가 더 작다. 학생이 **정답 너머의 관계까지** 배우게 하는 장치가 이 항이다.
+
 대표 결과가 3절 예제에서 쓴 **DistilBERT**다. 강의 자료 기준 BERT-base 대비 성능 97% 유지, 추론 60% 빠름, 크기 40% 감소. 위에서 직접 센 파라미터도 6,636만 / 1억 948만 = **0.606**으로 약 40% 작았다(층 수를 12에서 6으로 줄인 구조).
 
 ---
@@ -271,7 +341,7 @@ flowchart LR
 | 항목 | 내용 |
 | --- | --- |
 | 미세 조정 실습 | 강의 예제는 1,000개, 1 에폭이다. 이 글에서는 코드 구조만 정리했으니, 맥에서 직접 돌려 테스트셋 정확도를 재고 데이터 수(1,000 → 5,000)와 에폭에 따른 변화 비교 |
-| 증류 직접 구현 | 작은 교사(예: BERT-base 미세 조정본)와 학생(2층)을 두고, T와 α를 바꿔 가며 학생 정확도 비교. 증류 손실에 $$T^2$$를 곱하는 이유(기울기 크기 보정) 확인 |
+| 증류 직접 학습 | 손실 함수는 만들어 봤으니, 작은 교사(예: BERT-base 미세 조정본)와 학생(2층)을 실제로 학습시켜 T와 α에 따른 학생 정확도 비교 |
 | 한국어 PLM | KLUE 데이터셋으로 학습된 한국어 BERT로 감정 분석을 해 보고 영어 모델과 토큰화 차이 비교 |
 | 시험 대비 | MLM 15%와 80/10/10, RoBERTa 차이점 4가지, ALBERT 기법 3가지, 임베딩 분해 계산, 온도 softmax 식 |
 
